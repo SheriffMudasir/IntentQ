@@ -1,1 +1,1 @@
-"""IntentQ Services Package - AI Engine and Blockchain Signer."""
+"""IntentQ Services - AI Engine, Qubic RPC, and Discord Webhook."""

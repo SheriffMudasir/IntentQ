@@ -13,30 +13,44 @@ class IntentRequest(BaseModel):
     user_input: str = Field(..., description="Natural language command", example="Send 5000 Qubics to JAGG...")
 
 
-class TransactionResult(BaseModel):
-    """Response model for transaction execution results."""
-    status: Literal["success", "failed", "simulated"]
-    action: str
-    target_id: str
-    amount: int
-    tick: int
-    tx_hash: Optional[str] = None
-    message: str
-    explorer_link: Optional[str] = None
-
-
-class WalletStatus(BaseModel):
-    """Response model for wallet and network status."""
-    demo_wallet_balance: int
-    demo_wallet_id: str
-    current_tick: int
-    network: str
-
-
-class AIIntent(BaseModel):
-    """Structured output from the AI intent parser."""
-    action: Literal["transfer", "balance", "nostromo_buy", "unknown"]
+class ParsedIntent(BaseModel):
+    """Response model containing parsed intent from AI."""
+    action: Literal["transfer", "balance", "nostromo_buy", "validate_protocol", "launch_protocol", "unknown"]
     target_id: Optional[str] = None
     amount: int = 0
     asset: str = "QUBIC"
     confidence: float = 0.0
+    current_tick: int = 0
+    nostromo_target: Optional[str] = None
+    message: Optional[str] = None
+    
+    # Track 1: Nostromo Protocol Features
+    protocol_type: Optional[Literal["DeFi", "Payments", "Infrastructure", "Experimental"]] = None
+    feasibility_score: Optional[int] = None
+    suggestions: Optional[str] = None
+    token_supply: Optional[int] = None
+    protocol_description: Optional[str] = None
+
+
+class WalletStatus(BaseModel):
+    """Response model for wallet and network status."""
+    balance: int
+    wallet_id: str
+    current_tick: int
+    network: str
+    rpc_url: str
+
+
+class DiscordWebhookRequest(BaseModel):
+    """Request model for Discord webhook proxy."""
+    amount: int = Field(..., description="Transaction amount")
+    target_id: str = Field(..., description="Target Qubic address")
+    tx_hash: str = Field(..., description="Transaction hash")
+    is_nostromo: bool = Field(default=False, description="Is Nostromo IPO transaction")
+    status: str = Field(default="success", description="Transaction status")
+
+
+class DiscordWebhookResponse(BaseModel):
+    """Response model for Discord webhook proxy."""
+    success: bool
+    message: str

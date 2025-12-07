@@ -8,9 +8,13 @@ using Google Gemini API with fallback to keyword matching.
 import os
 import json
 import re
+import logging
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# Configure logger for AI engine
+logger = logging.getLogger("IntentQ.AI")
 
 
 class AIService:
@@ -45,11 +49,10 @@ class AIService:
                 temperature=0.1
             )
             self._initialized = True
-            print("Gemini AI Service initialized")
-        except ImportError:
-            print("google-genai not installed, using fallback parser")
+        except ImportError as e:
+            logger.warning(f"google-genai not installed: {e}. Using fallback parser")
         except Exception as e:
-            print(f"Gemini initialization failed: {e}")
+            logger.error(f"Gemini initialization FAILED: {type(e).__name__} - {str(e)[:100]}")
     
     def _get_system_prompt(self) -> str:
         """Returns the system prompt for intent parsing."""
@@ -60,17 +63,33 @@ Extract transaction details from natural language.
 RULES:
 1. Qubic IDs are EXACTLY 60 uppercase letters (A-Z only).
 2. If ID is invalid or missing, set target_id to null.
-3. Amounts are integers (support "k" notation: 5k = 5000).
+3. Amounts are integers (support "k" notation: 5k = 5000, "m" notation: 1m = 1000000).
 4. "Nostromo" or "IPO" mentions → action: "nostromo_buy"
 5. Balance inquiries → action: "balance"
+6. "Validate" or "check" protocol idea → action: "validate_protocol"
+7. "Launch" protocol on Nostromo → action: "launch_protocol"
+
+PROTOCOL VALIDATION (Track 1):
+- Classify protocol type: "DeFi", "Payments", "Infrastructure", "Experimental"
+- Score feasibility (0-100) based on Qubic's deterministic execution
+- Provide actionable suggestions for optimization (especially around Qubic's unique features)
+
+PROTOCOL LAUNCH (Track 1):
+- Extract token supply from amount mentions
+- Set target to Nostromo launchpad
+- Identify protocol category for proper wallet routing
 
 OUTPUT FORMAT (JSON only):
 {
-    "action": "transfer" | "balance" | "nostromo_buy" | "unknown",
+    "action": "transfer" | "balance" | "nostromo_buy" | "validate_protocol" | "launch_protocol" | "unknown",
     "target_id": "60_CHAR_ID_OR_NULL",
     "amount": INTEGER,
     "asset": "QUBIC",
-    "confidence": 0.0_TO_1.0
+    "confidence": 0.0_TO_1.0,
+    "protocol_type": "DeFi" | "Payments" | "Infrastructure" | "Experimental" | null,
+    "feasibility_score": 0-100 | null,
+    "suggestions": "STRING" | null,
+    "token_supply": INTEGER | null
 }
 """
 
@@ -121,7 +140,7 @@ Original request: {user_text}
             except json.JSONDecodeError as e:
                 last_error = str(e)
                 attempt += 1
-            except Exception:
+            except Exception as e:
                 return self._fallback_parser(user_text)
         
         return self._fallback_parser(user_text)
@@ -134,10 +153,11 @@ Original request: {user_text}
     
     def _fallback_parser(self, user_text: str) -> dict:
         """
-        Keyword-based parser for when AI is unavailable.
-        Ensures the system remains functional without API access.
+        Enhanced keyword-based parser for when AI is unavailable.
+        Handles various natural language patterns reliably.
         """
         text = user_text.lower()
+        original = user_text  # Keep original for ID extraction
         result = {
             "action": "unknown",
             "target_id": None,
@@ -146,37 +166,123 @@ Original request: {user_text}
             "confidence": 0.5
         }
         
-        # Nostromo/IPO detection
-        if "nostromo" in text or "ipo" in text:
+        # Protocol launch detection (Track 1) - Check BEFORE nostromo to avoid overlap
+        launch_keywords = ["launch", "deploy protocol", "start on nostromo", "launch on nostromo", "deploy on nostromo"]
+        if any(kw in text for kw in launch_keywords):
+            result["action"] = "launch_protocol"
+            result["confidence"] = 0.85
+            
+            # Extract token supply
+            result["amount"] = self._extract_amount(text) or 1000000  # Default 1M
+            result["token_supply"] = result["amount"]
+            
+            # Import Nostromo target ID
+            from app.services.qubic_rpc import NOSTROMO_TARGET_ID
+            result["nostromo_target"] = NOSTROMO_TARGET_ID
+            result["target_id"] = NOSTROMO_TARGET_ID
+            
+            # Detect protocol type (reuse from validation)
+            if any(word in text for word in ["defi", "lending", "dex", "yield"]):
+                result["protocol_type"] = "DeFi"
+            elif any(word in text for word in ["payment", "rwa", "tokenized"]):
+                result["protocol_type"] = "Payments"
+            elif any(word in text for word in ["tool", "infrastructure", "middleware"]):
+                result["protocol_type"] = "Infrastructure"
+            else:
+                result["protocol_type"] = "Experimental"
+            
+            return result
+        
+        # Nostromo/IPO detection (for standalone IPO investments, not launches)
+        nostromo_keywords = ["nostromo", "ipo", "invest in nostromo", "buy nostromo"]
+        if any(kw in text for kw in nostromo_keywords):
             result["action"] = "nostromo_buy"
-            result["confidence"] = 0.9
-            numbers = re.findall(r'\d+', text)
-            result["amount"] = int(numbers[0]) if numbers else 5000
+            result["confidence"] = 0.95
+            # Extract amount with support for "k" notation
+            amount = self._extract_amount(text)
+            result["amount"] = amount if amount > 0 else 5000
             return result
         
         # Balance inquiry detection
-        if "balance" in text or "how much" in text or "wallet" in text:
+        balance_keywords = ["balance", "how much", "wallet", "my qubic", "check balance", "show balance"]
+        if any(kw in text for kw in balance_keywords):
             result["action"] = "balance"
-            result["confidence"] = 0.8
+            result["confidence"] = 0.9
+            return result
+        
+        # Protocol validation detection (Track 1)
+        validate_keywords = ["validate", "check idea", "review protocol", "assess", "feasibility", "evaluate"]
+        if any(kw in text for kw in validate_keywords):
+            result["action"] = "validate_protocol"
+            result["confidence"] = 0.75
+            
+            # Detect protocol type
+            if any(word in text for word in ["defi", "lending", "dex", "yield", "swap", "derivatives"]):
+                result["protocol_type"] = "DeFi"
+            elif any(word in text for word in ["payment", "rwa", "tokenized", "asset"]):
+                result["protocol_type"] = "Payments"
+            elif any(word in text for word in ["tool", "infrastructure", "middleware", "sdk", "api"]):
+                result["protocol_type"] = "Infrastructure"
+            else:
+                result["protocol_type"] = "Experimental"
+            
+            # Default feasibility score
+            result["feasibility_score"] = 75
+            result["suggestions"] = f"Leverage Qubic's deterministic execution for {result['protocol_type']} reliability. Consider tick-based automation for real-time operations."
+            
             return result
         
         # Transfer detection
-        if any(word in text for word in ["send", "transfer", "pay", "give"]):
+        transfer_keywords = ["send", "transfer", "pay", "give", "move"]
+        if any(kw in text for kw in transfer_keywords):
             result["action"] = "transfer"
             result["confidence"] = 0.7
             
-            numbers = re.findall(r'\d+', text)
-            if numbers:
-                result["amount"] = int(numbers[0])
+            # Extract amount with "k" notation support
+            result["amount"] = self._extract_amount(text)
             
-            potential_ids = re.findall(r'[A-Z]{60}', user_text)
+            potential_ids = re.findall(r'[A-Z]{60}', original)
             if potential_ids:
                 result["target_id"] = potential_ids[0]
-                result["confidence"] = 0.9
+                result["confidence"] = 0.95
+            else:
+                partial_ids = re.findall(r'[A-Z]{50,70}', original)
+                if partial_ids:
+                    result["confidence"] = 0.4
             
             return result
         
+        if "help" in text or "what can" in text or "how to" in text:
+            result["action"] = "unknown"
+            result["confidence"] = 0.0
+            return result
+        
         return result
+    
+    def _extract_amount(self, text: str) -> int:
+        """
+        Extracts amount from text with support for:
+        - Plain numbers: 5000
+        - K notation: 5k, 5K -> 5000
+        - M notation: 1m, 1M -> 1000000
+        """
+        text = text.lower()
+        
+        # Match patterns like "5k", "10K", "1m", "2M"
+        k_match = re.search(r'(\d+(?:\.\d+)?)\s*k\b', text)
+        if k_match:
+            return int(float(k_match.group(1)) * 1000)
+        
+        m_match = re.search(r'(\d+(?:\.\d+)?)\s*m\b', text)
+        if m_match:
+            return int(float(m_match.group(1)) * 1000000)
+        
+        # Plain numbers
+        numbers = re.findall(r'\d+', text)
+        if numbers:
+            return int(numbers[0])
+        
+        return 0
 
 
 ai_service_instance = AIService()
